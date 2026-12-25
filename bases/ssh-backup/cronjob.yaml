@@ -48,6 +48,9 @@ spec:
                   readOnly: true
                 - name: backup-storage
                   mountPath: /backup
+                - name: disk-by-uuid
+                  mountPath: /dev/disk/by-uuid
+                  readOnly: true
           volumes:
             - name: backup-script
               configMap:
@@ -60,4 +63,8 @@ spec:
             - name: backup-storage
               hostPath:
                 path: /backup
+                type: Directory
+            - name: disk-by-uuid
+              hostPath:
+                path: /dev/disk/by-uuid
                 type: Directory

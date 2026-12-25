@@ -45,15 +45,22 @@ data:
 
       if [ -n "${REQUIRED_MOUNT_UUID}" ]; then
         UUID_LINK="/dev/disk/by-uuid/${REQUIRED_MOUNT_UUID}"
-        if [ ! -e "${UUID_LINK}" ]; then
-          echo "Expected backup disk UUID ${REQUIRED_MOUNT_UUID} is not present. Aborting." >&2
+        if [ ! -L "${UUID_LINK}" ]; then
+          echo "Cannot verify backup disk: ${UUID_LINK} is not visible in this container (the /dev/disk/by-uuid hostPath volume is required). Aborting." >&2
           exit 1
         fi
-        WANT_DEV="/dev/$(basename "$(readlink -f "${UUID_LINK}")")"
-        if [ "${DEV}" != "${WANT_DEV}" ]; then
-          echo "Mountpoint ${REQUIRED_MOUNTPOINT} is backed by ${DEV}, expected ${WANT_DEV} (UUID ${REQUIRED_MOUNT_UUID}). Aborting." >&2
-          exit 1
-        fi
+        # Plain readlink: the container has no device nodes, only the symlink
+        # name matters for the comparison.
+        UUID_BASE="$(basename "$(readlink "${UUID_LINK}")")"
+        WANT_DEV="/dev/${UUID_BASE}"
+        case "${DEV}" in
+          *"${REQUIRED_MOUNT_UUID}"*) : ;;
+          "${WANT_DEV}"|"/dev/${UUID_BASE}") : ;;
+          *)
+            echo "Mountpoint ${REQUIRED_MOUNTPOINT} is backed by ${DEV}, expected ${WANT_DEV} (UUID ${REQUIRED_MOUNT_UUID}). Aborting." >&2
+            exit 1
+            ;;
+        esac
       fi
 
       echo "Backup destination ${REQUIRED_MOUNTPOINT} verified (device ${DEV})."
