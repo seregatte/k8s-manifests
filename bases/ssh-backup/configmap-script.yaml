@@ -15,27 +15,102 @@ data:
     BACKUP_PORT="${BACKUP_PORT:-22}"
     RETENTION_DAYS="${RETENTION_DAYS:-30}"
     REQUIRED_MOUNTPOINT="${REQUIRED_MOUNTPOINT:-}"
+    REQUIRED_MOUNT_UUID="${REQUIRED_MOUNT_UUID:-}"
     TIMESTAMP="$(date -u +%Y%m%d_%H%M%S)"
 
-    if [ -n "$REQUIRED_MOUNTPOINT" ] && ! grep -q " ${REQUIRED_MOUNTPOINT} " /proc/mounts; then
-      echo "required mountpoint not present: ${REQUIRED_MOUNTPOINT}" >&2
-      exit 1
-    fi
+    # Fail closed: durable backups must never land on the node root
+    # filesystem when the backup disk is missing, misattached, or remounted
+    # read-only after I/O errors.
+    verify_destination() {
+      if [ -z "${REQUIRED_MOUNTPOINT}" ]; then
+        echo "REQUIRED_MOUNTPOINT is not set; refusing to write durable backups." >&2
+        exit 1
+      fi
+
+      # /proc/mounts escapes spaces as \040; match both raw and escaped forms.
+      ESCAPED="$(printf '%s' "${REQUIRED_MOUNTPOINT}" | sed 's/ /\\040/g')"
+      DEV="$(awk -v a="${REQUIRED_MOUNTPOINT}" -v b="${ESCAPED}" \
+        '$2==a || $2==b {print $1; exit}' /proc/mounts || true)"
+
+      if [ -z "${DEV}" ]; then
+        echo "Mountpoint ${REQUIRED_MOUNTPOINT} is not mounted. Aborting to avoid writing to the node root filesystem." >&2
+        exit 1
+      fi
+
+      if ! touch "${REQUIRED_MOUNTPOINT}/.ssh-backup-write-test" 2>/dev/null; then
+        echo "Mountpoint ${REQUIRED_MOUNTPOINT} is not writable (read-only remount after I/O error?). Aborting." >&2
+        exit 1
+      fi
+      rm -f "${REQUIRED_MOUNTPOINT}/.ssh-backup-write-test"
+
+      if [ -n "${REQUIRED_MOUNT_UUID}" ]; then
+        UUID_LINK="/dev/disk/by-uuid/${REQUIRED_MOUNT_UUID}"
+        if [ ! -e "${UUID_LINK}" ]; then
+          echo "Expected backup disk UUID ${REQUIRED_MOUNT_UUID} is not present. Aborting." >&2
+          exit 1
+        fi
+        WANT_DEV="/dev/$(basename "$(readlink -f "${UUID_LINK}")")"
+        if [ "${DEV}" != "${WANT_DEV}" ]; then
+          echo "Mountpoint ${REQUIRED_MOUNTPOINT} is backed by ${DEV}, expected ${WANT_DEV} (UUID ${REQUIRED_MOUNT_UUID}). Aborting." >&2
+          exit 1
+        fi
+      fi
+
+      echo "Backup destination ${REQUIRED_MOUNTPOINT} verified (device ${DEV})."
+    }
 
     SNAPSHOTS_DIR="${DESTINATION}/snapshots"
     TMP_DIR="${DESTINATION}/tmp"
     LATEST_LINK="${SNAPSHOTS_DIR}/latest"
-    PARTIAL_DIR="${TMP_DIR}/partial-${TIMESTAMP}"
+    # Fixed partial directory name: a Job retry resumes from the interrupted
+    # transfer instead of restarting the copy from zero.
+    PARTIAL_DIR="${TMP_DIR}/partial-current"
     BACKUP_DIR="${SNAPSHOTS_DIR}/${TIMESTAMP}"
 
-    mkdir -p "${SNAPSHOTS_DIR}" "${TMP_DIR}"
+    verify_destination
 
-    cleanup_partial() {
-      if [ -d "${PARTIAL_DIR}" ]; then
-        rm -rf "${PARTIAL_DIR}"
+    # Cross-job lock: manual retries and scheduled runs share the fixed
+    # partial directory and must never rsync into it concurrently.
+    LOCK_DIR="${TMP_DIR}/.lock"
+    mkdir -p "${TMP_DIR}"
+    if ! mkdir "${LOCK_DIR}" 2>/dev/null; then
+      if [ -n "$(find "${LOCK_DIR}" -maxdepth 0 -mmin +720 2>/dev/null)" ]; then
+        echo "Stealing lock older than 12h from ${LOCK_DIR}."
+        rmdir "${LOCK_DIR}" 2>/dev/null || rm -rf "${LOCK_DIR}"
+        mkdir "${LOCK_DIR}"
+      else
+        echo "Another backup run holds ${LOCK_DIR}; refusing to overlap." >&2
+        exit 1
+      fi
+    fi
+
+    SUCCESS=0
+    cleanup() {
+      rmdir "${LOCK_DIR}" 2>/dev/null || true
+      if [ "${SUCCESS}" -ne 1 ]; then
+        echo "Run ended without success; partial data preserved in ${PARTIAL_DIR}." >&2
       fi
     }
-    trap cleanup_partial EXIT INT TERM
+    trap cleanup EXIT INT TERM
+
+    mkdir -p "${SNAPSHOTS_DIR}"
+
+    # Retire legacy per-run partial directories created by older versions of
+    # this script; they are not resumable and leak space on the backup disk.
+    find "${TMP_DIR}" -maxdepth 1 -mindepth 1 -name 'partial-*' \
+      ! -name 'partial-current' -mtime +"${RETENTION_DAYS}" \
+      -exec rm -rf -- {} \; 2>/dev/null || true
+
+    # Discard resume data older than 24h; it is too diverged to be worth
+    # continuing.
+    if [ -d "${PARTIAL_DIR}" ]; then
+      if [ -n "$(find "${PARTIAL_DIR}" -maxdepth 0 -mmin +1440 2>/dev/null)" ]; then
+        echo "Discarding stale partial data older than 24h."
+        rm -rf "${PARTIAL_DIR}"
+      else
+        echo "Resuming from existing partial data in ${PARTIAL_DIR}."
+      fi
+    fi
 
     mkdir -p "${PARTIAL_DIR}"
 
@@ -51,23 +126,32 @@ data:
       set -- "$@" "${BACKUP_USER}@${BACKUP_HOST}:${remote_path}"
     done
 
-    SSH_CMD="ssh -p ${BACKUP_PORT} -i /root/.ssh/id_ed25519 -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/dev/null"
+    # ServerAliveInterval/CountMax detect silent WAN drops; ConnectTimeout
+    # bounds the SSH handshake.
+    SSH_CMD="ssh -p ${BACKUP_PORT} -i /root/.ssh/id_ed25519 -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o GlobalKnownHostsFile=/dev/null -o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=4"
 
     if ! rsync -e "${SSH_CMD}" \
       -a -H -A -X --numeric-ids --delete --delete-excluded --relative \
+      --partial --partial-dir=.rsync-partial \
       ${LINK_DEST:+${LINK_DEST}} \
       "$@" \
       "${PARTIAL_DIR}/"; then
-      echo "rsync failed" >&2
+      echo "rsync failed; partial data kept in ${PARTIAL_DIR} for retry." >&2
       exit 1
     fi
 
+    rm -rf "${BACKUP_DIR}"
     mv "${PARTIAL_DIR}" "${BACKUP_DIR}"
-    rm -f "${LATEST_LINK}"
-    ln -s "${BACKUP_DIR}" "${LATEST_LINK}"
+    ln -sfn "${BACKUP_DIR}" "${LATEST_LINK}"
+    echo "Snapshot created: ${BACKUP_DIR}"
+
+    # The promoted snapshot is now BACKUP_DIR; recreate the resume directory
+    # empty for the next run.
+    mkdir -p "${PARTIAL_DIR}"
 
     find "${SNAPSHOTS_DIR}" -maxdepth 1 -mindepth 1 -type d \
       ! -path "${BACKUP_DIR}" -mtime +"${RETENTION_DAYS}" \
       -exec rm -rf -- {} \;
 
-    trap - EXIT INT TERM
+    SUCCESS=1
+    echo "Backup completed successfully."
