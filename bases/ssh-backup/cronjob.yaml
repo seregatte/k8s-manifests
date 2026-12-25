@@ -35,6 +35,8 @@ spec:
                   value: "30"
                 - name: REQUIRED_MOUNTPOINT
                   value: /backup
+                - name: REQUIRED_MOUNT_UUID
+                  value: ""
               volumeMounts:
                 - name: backup-script
                   mountPath: /scripts/backup.sh
